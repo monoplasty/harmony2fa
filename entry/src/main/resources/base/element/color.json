@@ -1,0 +1,15 @@
+{
+  "color": [
+    { "name": "splash_background", "value": "#007DFF" },
+    { "name": "page_background", "value": "#F3F7FC" },
+    { "name": "surface", "value": "#FFFFFF" },
+    { "name": "ink", "value": "#142A44" },
+    { "name": "muted", "value": "#4E627C" },
+    { "name": "border", "value": "#D7E3F0" },
+    { "name": "accent", "value": "#007DFF" },
+    { "name": "accent_text", "value": "#004B9B" },
+    { "name": "on_accent", "value": "#03162C" },
+    { "name": "accent_soft", "value": "#DFEEFF" },
+    { "name": "danger", "value": "#AA312B" }
+  ]
+}
