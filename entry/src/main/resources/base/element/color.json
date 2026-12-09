@@ -8,7 +8,8 @@
     { "name": "border", "value": "#D7E3F0" },
     { "name": "accent", "value": "#007DFF" },
     { "name": "accent_text", "value": "#004B9B" },
-    { "name": "on_accent", "value": "#03162C" },
+    { "name": "primary_button", "value": "#0069D9" },
+    { "name": "on_accent", "value": "#FFFFFF" },
     { "name": "accent_soft", "value": "#DFEEFF" },
     { "name": "danger", "value": "#AA312B" }
   ]

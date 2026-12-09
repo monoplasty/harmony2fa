@@ -1,3 +1,5 @@
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { privacyManager } from '@kit.AppGalleryKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { parseGoogleMigration } from '../core/GoogleMigration';
@@ -5,13 +7,20 @@ import {
   generateTotp, manualAccount, OtpInputError, parseOtpUri, secondsRemaining, totpStep, TotpAccount
 } from '../core/Otp';
 import { addAccount, loadAccounts, removeAccount, StoredAccount } from '../platform/AccountStore';
+import { saveTheme, THEME_STORAGE_KEY } from '../platform/AppTheme';
 import { copyCode, decodeUtf8, signHmac } from '../platform/DeviceOtp';
+import { exportBackup, selectBackup, unlockBackup } from '../platform/LocalBackup';
+
+const PRIVACY_SERVICE_NOT_CONFIGURED = 1006700003;
 
 enum PageMode {
   List,
+  Settings,
+  Google,
+  BackupImport,
+  BackupExport,
   Manual,
-  Review,
-  Privacy
+  Review
 }
 
 interface CodeRow {
@@ -37,7 +46,7 @@ function actionStyle(background: Resource, foreground: Resource, height: number)
 @Extend(TextInput)
 function formStyle() {
   .width('100%')
-  .height(48)
+  .height(44)
   .backgroundColor($r('app.color.page_background'))
   .fontColor($r('app.color.ink'))
   .placeholderColor($r('app.color.muted'))
@@ -48,7 +57,7 @@ function formStyle() {
 @Styles
 function cardSurface() {
   .width('100%')
-  .padding(16)
+  .padding(12)
   .backgroundColor($r('app.color.surface'))
   .border({ width: 1, color: $r('app.color.border') })
   .borderRadius(18)
@@ -57,6 +66,8 @@ function cardSurface() {
 @Entry
 @Component
 struct Index {
+  @StorageProp(THEME_STORAGE_KEY) private colorMode: ConfigurationConstant.ColorMode =
+    ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT;
   @State private screen: PageMode = PageMode.List;
   @State private rows: CodeRow[] = [];
   @State private now: number = Date.now();
@@ -68,12 +79,18 @@ struct Index {
   @State private issuer: string = '';
   @State private name: string = '';
   @State private setupKey: string = '';
+  @State private hasBackupFile: boolean = false;
+  @State private backupPassword: string = '';
+  @State private backupConfirmation: string = '';
   @State private reviewNames: string[] = [];
   @State private reviewSkipped: number = 0;
   @State private reviewBatch: string = '';
+  @State private privacyRevoked: boolean = false;
 
   private accounts: StoredAccount[] = [];
   private pending: TotpAccount[] = [];
+  private backupBytes: Uint8Array | undefined;
+  private reviewFrom: PageMode = PageMode.List;
   private codeCache = new Map<string, CodeRow>();
   private timer: number = -1;
   private visible: boolean = false;
@@ -82,6 +99,81 @@ struct Index {
 
   onPageShow(): void {
     this.visible = true;
+    // HarmonyOS handles first-launch consent for the distributed app.
+    this.startAccountUpdates();
+  }
+
+  private async openPrivacyPolicy(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context || this.busy) {
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    try {
+      if (canIUse('SystemCapability.AppGalleryService.PrivacyManager')) {
+        const link = privacyManager.getAppPrivacyMgmtInfo().privacyInfo.find(
+          (entry: privacyManager.AppPrivacyLink) =>
+            entry.type === privacyManager.AppPrivacyLinkType.PRIVACY_STATEMENT_LINK);
+        if (link?.url.startsWith('https://')) {
+          await context.openLink(link.url, { appLinkingOnly: false });
+          return;
+        }
+      }
+      this.error = '此版本暂时无法查看华为托管的隐私声明。';
+    } catch (error) {
+      this.error = (error as BusinessError).code === PRIVACY_SERVICE_NOT_CONFIGURED ?
+        '当前安装版本未启用华为隐私托管。' : '暂时无法打开华为托管的隐私声明，请稍后重试。';
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private confirmPrivacyRevocation(): void {
+    this.getUIContext().showAlertDialog({
+      title: '撤回隐私同意',
+      message: '撤回后应用将退出，本机账户会保留。再次打开时，系统会重新提示阅读隐私声明。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '撤回同意', action: () => this.revokePrivacyConsent() }
+    });
+  }
+
+  private async revokePrivacyConsent(): Promise<void> {
+    if (this.busy || this.privacyRevoked) {
+      return;
+    }
+    this.error = '';
+    try {
+      if (!canIUse('SystemCapability.AppGalleryService.PrivacyManager')) {
+        this.error = '当前设备无法使用华为隐私管理服务。';
+        return;
+      }
+      privacyManager.disableService();
+    } catch (error) {
+      this.error = (error as BusinessError).code === PRIVACY_SERVICE_NOT_CONFIGURED ?
+        '当前安装版本未启用华为隐私托管。' : '暂时无法撤回隐私同意，请稍后重试。';
+      return;
+    }
+
+    this.privacyRevoked = true;
+    this.stopAccountUpdates();
+    this.accounts = [];
+    await this.exitAfterPrivacyRevocation();
+  }
+
+  private async exitAfterPrivacyRevocation(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    try {
+      await context?.terminateSelf();
+    } catch (_) {
+      this.error = '暂时无法退出。你可以使用系统返回操作关闭应用。';
+    }
+  }
+
+  private startAccountUpdates(): void {
+    if (this.privacyRevoked || !this.visible) {
+      return;
+    }
     this.tick();
     if (this.timer < 0) {
       this.timer = setInterval(() => this.tick(), 250);
@@ -93,10 +185,16 @@ struct Index {
 
   onPageHide(): void {
     this.visible = false;
+    this.stopAccountUpdates();
+  }
+
+  private stopAccountUpdates(): void {
     this.revision++;
     this.rows = [];
     this.codeCache.clear();
     this.setupKey = '';
+    this.backupPassword = '';
+    this.backupConfirmation = '';
     if (this.timer >= 0) {
       clearInterval(this.timer);
       this.timer = -1;
@@ -108,11 +206,11 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.screen === PageMode.List) {
+    if (this.privacyRevoked || this.screen === PageMode.List) {
       return false;
     }
     if (!this.busy) {
-      this.showList();
+      this.goBack();
     }
     return true;
   }
@@ -130,7 +228,7 @@ struct Index {
   }
 
   private async readAccounts(): Promise<void> {
-    if (this.busy) {
+    if (this.privacyRevoked || this.busy) {
       return;
     }
     this.busy = true;
@@ -196,47 +294,61 @@ struct Index {
     return row.code.slice(0, half) + ' ' + row.code.slice(half);
   }
 
-  private showList(): void {
+  private navigate(screen: PageMode): void {
     this.issuer = '';
     this.name = '';
     this.setupKey = '';
+    this.backupPassword = '';
+    this.backupConfirmation = '';
+    this.backupBytes = undefined;
+    this.hasBackupFile = false;
     this.pending = [];
     this.reviewNames = [];
     this.reviewSkipped = 0;
     this.reviewBatch = '';
     this.error = '';
-    this.screen = PageMode.List;
+    this.notice = '';
+    this.screen = screen;
     this.tick();
   }
 
-  private showManual(): void {
-    this.notice = '';
-    this.error = '';
-    this.screen = PageMode.Manual;
+  private goBack(): void {
+    if (this.screen === PageMode.Review) {
+      this.navigate(this.reviewFrom);
+    } else if (this.screen === PageMode.Google ||
+      this.screen === PageMode.BackupImport || this.screen === PageMode.BackupExport) {
+      this.navigate(PageMode.Settings);
+    } else {
+      this.navigate(PageMode.List);
+    }
   }
 
-  private reviewUri(input: string): void {
-    this.reviewSkipped = 0;
-    this.reviewBatch = '';
-    if (/^otpauth-migration:/i.test(input)) {
-      const result = parseGoogleMigration(input, decodeUtf8);
-      this.pending = result.accounts;
-      this.reviewSkipped = result.skipped;
-      if (result.pages > 1) {
-        this.reviewBatch = `此二维码为第 ${result.page}/${result.pages} 张。请逐张扫描迁移码。`;
-      }
-    } else {
-      this.pending = [parseOtpUri(input)];
-    }
-
-    this.reviewNames = this.pending.map((account: TotpAccount): string =>
+  private showReview(accounts: TotpAccount[], from: PageMode, skipped: number = 0, batch: string = ''): void {
+    this.pending = accounts;
+    this.reviewFrom = from;
+    this.reviewSkipped = skipped;
+    this.reviewBatch = batch;
+    this.reviewNames = accounts.map((account: TotpAccount): string =>
       account.issuer ? `${account.issuer} · ${account.name}` : account.name);
     this.error = '';
     this.setupKey = '';
     this.screen = PageMode.Review;
   }
 
-  private async scan(): Promise<void> {
+  private reviewUri(input: string, googleOnly: boolean = false): void {
+    const from = googleOnly ? PageMode.Google : PageMode.List;
+    if (/^otpauth-migration:/i.test(input)) {
+      const result = parseGoogleMigration(input, decodeUtf8);
+      const batch = result.pages > 1 ? `此二维码为第 ${result.page}/${result.pages} 张。请逐张扫描迁移码。` : '';
+      this.showReview(result.accounts, from, result.skipped, batch);
+    } else if (googleOnly) {
+      throw new OtpInputError('请扫描 Google Authenticator「导出账号」生成的二维码。');
+    } else {
+      this.showReview([parseOtpUri(input)], from);
+    }
+  }
+
+  private async scan(googleOnly: boolean = false): Promise<void> {
     const context = this.getUIContext().getHostContext();
     if (!context || this.busy) {
       return;
@@ -250,12 +362,13 @@ struct Index {
         enableAlbum: true,
         enableMultiMode: false
       });
-      this.reviewUri(result.originalValue.trim());
+      this.reviewUri(result.originalValue.trim(), googleOnly);
     } catch (error) {
       if (error instanceof OtpInputError) {
         this.error = error.message;
       } else if ((error as BusinessError).code !== 1000500002) {
-        this.error = '无法完成扫码。你也可以手动输入设置密钥。';
+        this.error = googleOnly ? '无法完成扫码，请重试或从相册选择迁移二维码。' :
+          '无法完成扫码。你也可以手动输入设置密钥。';
       }
     } finally {
       this.busy = false;
@@ -272,6 +385,96 @@ struct Index {
       }
     } catch (error) {
       this.error = error instanceof OtpInputError ? error.message : '无法读取设置密钥。';
+    }
+  }
+
+  private async toggleTheme(): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (!context || this.busy) {
+      return;
+    }
+    const mode = this.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ?
+      ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT : ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    this.busy = true;
+    this.error = '';
+    try {
+      await saveTheme(context, mode);
+    } catch (_) {
+      this.error = '暂时无法切换主题，请重试。';
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async chooseBackup(): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (!context || this.busy || !this.loaded) {
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    this.backupPassword = '';
+    this.backupBytes = undefined;
+    this.hasBackupFile = false;
+    try {
+      this.backupBytes = await selectBackup(context);
+      this.hasBackupFile = this.backupBytes !== undefined;
+    } catch (error) {
+      this.error = error instanceof OtpInputError ? error.message : '无法读取备份文件，请重新选择。';
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async openBackup(): Promise<void> {
+    const bytes = this.backupBytes;
+    if (!bytes || !this.backupPassword || this.busy || !this.loaded) {
+      return;
+    }
+    const password = this.backupPassword;
+    this.busy = true;
+    this.error = '';
+    this.backupPassword = '';
+    try {
+      const accounts = await unlockBackup(bytes, password);
+      this.backupBytes = undefined;
+      this.hasBackupFile = false;
+      this.showReview(accounts, PageMode.Settings);
+    } catch (error) {
+      this.error = error instanceof OtpInputError ? error.message : '无法读取备份中的账户。';
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async writeBackup(): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (!context || this.busy || !this.loaded || this.accounts.length === 0) {
+      return;
+    }
+    if (this.backupPassword !== this.backupConfirmation) {
+      this.error = '两次输入的密码不一致。';
+      return;
+    }
+    const password = this.backupPassword;
+    if (password.trim().length < 12) {
+      this.error = '请输入至少 12 个字符的备份密码。';
+      return;
+    }
+    this.busy = true;
+    this.error = '';
+    this.backupPassword = '';
+    this.backupConfirmation = '';
+    try {
+      const accounts = this.accounts.map((record: StoredAccount): TotpAccount => record.account);
+      if (await exportBackup(context, accounts, password)) {
+        this.navigate(PageMode.Settings);
+        this.notice = `已导出 ${accounts.length} 个账户。`;
+      }
+    } catch (error) {
+      this.error = error instanceof OtpInputError ? error.message : '无法保存备份，请检查文件保存位置后重试。';
+    } finally {
+      this.busy = false;
     }
   }
 
@@ -314,7 +517,8 @@ struct Index {
     }
     this.search = '';
     const skipped = this.reviewSkipped;
-    this.showList();
+    const destination = this.screen === PageMode.Review ? this.reviewFrom : PageMode.List;
+    this.navigate(destination);
     this.notice = `已添加 ${added} 个账户`;
     if (duplicates > 0) {
       this.notice += `，已跳过 ${duplicates} 个重复账户`;
@@ -388,7 +592,7 @@ struct Index {
 
   @Builder
   private pageHeader(title: string) {
-    Row({ space: 12 }) {
+    Row({ space: 8 }) {
       Button() {
         SymbolGlyph($r('sys.symbol.chevron_left'))
           .fontSize(20)
@@ -399,7 +603,7 @@ struct Index {
       .padding(0)
       .accessibilityText('返回')
       .enabled(!this.busy)
-      .onClick(() => this.showList())
+      .onClick(() => this.goBack())
       Text(title)
         .fontSize(26)
         .fontWeight(FontWeight.Bold)
@@ -417,7 +621,7 @@ struct Index {
         .fontColor($r('app.color.danger'))
         .width('100%')
     }
-    if (this.notice.length > 0 && this.screen === PageMode.List) {
+    if (this.notice.length > 0) {
       Text(this.notice)
         .fontSize(14)
         .lineHeight(21)
@@ -428,8 +632,8 @@ struct Index {
 
   @Builder
   private accountCard(row: CodeRow) {
-    Column({ space: 8 }) {
-      Column({ space: 4 }) {
+    Column({ space: 6 }) {
+      Column({ space: 2 }) {
         Text(row.issuer || row.name)
           .fontSize(18)
           .fontWeight(FontWeight.Bold)
@@ -486,7 +690,7 @@ struct Index {
 
   @Builder
   private listScreen() {
-    Row({ space: 12 }) {
+    Row({ space: 8 }) {
       Image($r('app.media.start_icon'))
         .width(44)
         .height(44)
@@ -494,27 +698,58 @@ struct Index {
         .borderRadius(12)
         .accessibilityLevel('no')
       Column({ space: 2 }) {
-        Text('验证码')
-          .fontSize(28)
+        Text($r('app.string.app_name'))
+          .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.ink'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text('离线两步验证')
           .fontSize(13)
           .fontColor($r('app.color.muted'))
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
-      Button('隐私')
+      Row({ space: 8 }) {
+        Button() {
+          SymbolGlyph(this.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ?
+            $r('sys.symbol.sun_max') : $r('sys.symbol.moon'))
+            .fontSize(21)
+            .fontColor([$r('app.color.accent_text')])
+        }
         .actionStyle($r('app.color.accent_soft'), $r('app.color.accent_text'), 44)
+        .width(44)
+        .padding(0)
+        .accessibilityText(this.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ? '切换到浅色主题' : '切换到深色主题')
         .enabled(!this.busy)
-        .onClick(() => {
-          this.error = '';
-          this.screen = PageMode.Privacy;
-        })
+        .onClick(() => this.toggleTheme())
+        Button() {
+          SymbolGlyph($r('sys.symbol.gearshape'))
+            .fontSize(21)
+            .fontColor([$r('app.color.accent_text')])
+        }
+        .actionStyle($r('app.color.accent_soft'), $r('app.color.accent_text'), 44)
+        .width(44)
+        .padding(0)
+        .accessibilityText('设置')
+        .enabled(!this.busy)
+        .onClick(() => this.navigate(PageMode.Settings))
+      }
     }
     .width('100%')
 
-    Row({ space: 10 }) {
+    Search({ placeholder: '搜索服务商或账户', value: this.search })
+      .width('100%')
+      .height(44)
+      .backgroundColor($r('app.color.surface'))
+      .border({ width: 1, color: $r('app.color.border') })
+      .fontColor($r('app.color.ink'))
+      .placeholderColor($r('app.color.muted'))
+      .textFont({ size: 15 })
+      .accessibilityText('搜索服务商或账户')
+      .onChange((value: string) => this.search = value)
+
+    Row({ space: 8 }) {
       Button() {
         Row({ space: 6 }) {
           SymbolGlyph($r('sys.symbol.qrcode'))
@@ -526,7 +761,7 @@ struct Index {
             .fontColor($r('app.color.on_accent'))
         }
       }
-      .actionStyle($r('app.color.accent'), $r('app.color.on_accent'), 48)
+      .actionStyle($r('app.color.primary_button'), $r('app.color.on_accent'), 44)
       .layoutWeight(1)
       .accessibilityText('扫描二维码')
       .enabled(this.loaded && !this.busy)
@@ -542,11 +777,11 @@ struct Index {
             .fontColor($r('app.color.accent_text'))
         }
       }
-      .actionStyle($r('app.color.accent_soft'), $r('app.color.accent_text'), 48)
+      .actionStyle($r('app.color.accent_soft'), $r('app.color.accent_text'), 44)
       .layoutWeight(1)
       .accessibilityText('手动添加')
       .enabled(this.loaded && !this.busy)
-      .onClick(() => this.showManual())
+      .onClick(() => this.navigate(PageMode.Manual))
     }
     .width('100%')
 
@@ -555,33 +790,24 @@ struct Index {
       if (this.busy) {
         Text('正在读取账户…').fontSize(15).fontColor($r('app.color.muted'))
       } else {
-        Button('重试').height(44).onClick(() => this.readAccounts())
+        Button('重试')
+          .actionStyle($r('app.color.primary_button'), $r('app.color.on_accent'), 44)
+          .onClick(() => this.readAccounts())
       }
-    } else if (this.accounts.length === 0) {
-      Column({ space: 10 }) {
+    } else if (this.rows.length === 0 && this.accounts.length === 0) {
+      Column({ space: 8 }) {
         Text('还没有账户')
           .fontSize(22)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.ink'))
         Text('打开服务的两步验证设置，扫描验证器二维码，或手动输入设置密钥。')
           .fontSize(15)
-          .lineHeight(24)
+          .lineHeight(22)
           .fontColor($r('app.color.muted'))
       }
       .alignItems(HorizontalAlign.Start)
       .cardSurface()
     } else {
-      if (this.accounts.length > 1) {
-        Search({ placeholder: '搜索服务商或账户', value: this.search })
-          .width('100%')
-          .height(46)
-          .backgroundColor($r('app.color.surface'))
-          .fontColor($r('app.color.ink'))
-          .placeholderColor($r('app.color.muted'))
-          .textFont({ size: 15 })
-          .accessibilityText('搜索服务商或账户')
-          .onChange((value: string) => this.search = value)
-      }
       if (this.rows.length > 0 && this.filteredRows().length === 0) {
         Text('没有匹配的账户。').fontSize(15).fontColor($r('app.color.muted'))
       }
@@ -592,9 +818,139 @@ struct Index {
   }
 
   @Builder
+  private settingsRow(title: string, subtitle: string, enabled: boolean, action: () => void) {
+    Button() {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+          Text(subtitle).fontSize(13).fontColor($r('app.color.muted'))
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        SymbolGlyph($r('sys.symbol.chevron_right'))
+          .fontSize(15)
+          .fontColor([$r('app.color.muted')])
+          .accessibilityLevel('no')
+      }
+      .width('100%')
+    }
+    .type(ButtonType.Normal)
+    .width('100%')
+    .constraintSize({ minHeight: 48 })
+    .padding({ top: 6, bottom: 6, left: 0, right: 0 })
+    .backgroundColor($r('app.color.surface'))
+    .borderRadius(10)
+    .opacity(enabled && !this.busy ? 1 : 0.5)
+    .enabled(enabled && !this.busy)
+    .accessibilityText(title)
+    .accessibilityDescription(subtitle)
+    .onClick(action)
+  }
+
+  @Builder
+  private settingsScreen() {
+    this.pageHeader('设置')
+    this.feedback()
+    Column() {
+      this.settingsRow('从本地导入', '选择 .h2fa 加密备份恢复账户', this.loaded, () => this.navigate(PageMode.BackupImport))
+      Divider().color($r('app.color.border'))
+      this.settingsRow('导出到本地', '将全部账户保存为加密备份', this.loaded && this.accounts.length > 0,
+        () => this.navigate(PageMode.BackupExport))
+      Divider().color($r('app.color.border'))
+      this.settingsRow('从 Google Authenticator 导入', '扫描 Google 验证器的迁移二维码', this.loaded,
+        () => this.navigate(PageMode.Google))
+    }
+    .cardSurface()
+
+    Column() {
+      this.settingsRow('隐私政策', '查看华为托管的隐私声明', true, () => this.openPrivacyPolicy())
+      Divider().color($r('app.color.border'))
+      this.settingsRow('撤回隐私同意', '撤回后退出应用，本机账户会保留', true, () => this.confirmPrivacyRevocation())
+    }
+    .cardSurface()
+  }
+
+  @Builder
+  private googleScreen() {
+    this.pageHeader('从 Google 导入')
+    Column({ space: 8 }) {
+      Text('在旧设备上打开 Google Authenticator，选择「转移账号」→「导出账号」，选中账户并生成二维码。')
+        .fontSize(15)
+        .lineHeight(22)
+        .fontColor($r('app.color.ink'))
+      Text('如果生成了多张二维码，请逐张扫描并确认导入。')
+        .fontSize(14)
+        .lineHeight(21)
+        .fontColor($r('app.color.muted'))
+    }
+    .alignItems(HorizontalAlign.Start)
+    .cardSurface()
+    this.feedback()
+    Button('扫描迁移二维码')
+      .actionStyle($r('app.color.primary_button'), $r('app.color.on_accent'), 44)
+      .width('100%')
+      .enabled(!this.busy)
+      .onClick(() => this.scan(true))
+  }
+
+  @Builder
+  private backupScreen(exporting: boolean) {
+    this.pageHeader(exporting ? '导出到本地' : '从本地导入')
+    Column({ space: 8 }) {
+      Text(exporting ? '备份包含所有账户的设置密钥。请设置至少 12 个字符的密码并妥善保管，恢复时需要此密码。' :
+        this.hasBackupFile ? '已选择备份文件。请输入导出时设置的密码。' :
+          '选择通过本应用导出的 .h2fa 文件。输入原备份密码后，可核对账户并确认导入。')
+        .fontSize(15)
+        .lineHeight(22)
+        .fontColor($r('app.color.ink'))
+      if (!exporting) {
+        Button(this.hasBackupFile ? '重新选择文件' : '选择备份文件')
+          .actionStyle($r('app.color.accent_soft'), $r('app.color.accent_text'), 44)
+          .width('100%')
+          .enabled(!this.busy)
+          .onClick(() => this.chooseBackup())
+      }
+      if (exporting || this.hasBackupFile) {
+        TextInput({ placeholder: '备份密码', text: this.backupPassword })
+          .formStyle()
+          .type(InputType.Password)
+          .maxLength(128)
+          .accessibilityText('备份密码')
+          .enabled(!this.busy)
+          .onChange((value: string) => this.backupPassword = value)
+      }
+      if (exporting) {
+        TextInput({ placeholder: '再次输入密码', text: this.backupConfirmation })
+          .formStyle()
+          .type(InputType.Password)
+          .maxLength(128)
+          .accessibilityText('再次输入密码')
+          .enabled(!this.busy)
+          .onChange((value: string) => this.backupConfirmation = value)
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .cardSurface()
+    this.feedback()
+    if (exporting || this.hasBackupFile) {
+      Button(exporting ? '选择保存位置' : '解密并继续')
+        .actionStyle($r('app.color.primary_button'), $r('app.color.on_accent'), 44)
+        .width('100%')
+        .enabled(!this.busy && this.backupPassword.length > 0 && (!exporting || this.backupConfirmation.length > 0))
+        .onClick(() => {
+          if (exporting) {
+            this.writeBackup();
+          } else {
+            this.openBackup();
+          }
+        })
+    }
+  }
+
+  @Builder
   private manualScreen() {
     this.pageHeader('手动添加')
-    Column({ space: 10 }) {
+    Column({ space: 8 }) {
       Text('服务商（选填）').fontSize(14).fontColor($r('app.color.ink'))
       TextInput({ placeholder: '例如 Google 或 Microsoft', text: this.issuer })
         .formStyle()
@@ -623,7 +979,7 @@ struct Index {
       .fontColor($r('app.color.muted'))
     this.feedback()
     Button(this.busy ? '正在保存…' : '继续')
-      .actionStyle($r('app.color.accent'), $r('app.color.on_accent'), 48)
+      .actionStyle($r('app.color.primary_button'), $r('app.color.on_accent'), 44)
       .width('100%')
       .enabled(!this.busy && this.setupKey.trim().length > 0)
       .onClick(() => this.saveManual())
@@ -642,9 +998,9 @@ struct Index {
         .fontColor($r('app.color.muted'))
     }
     if (this.reviewNames.length > 0) {
-      Column({ space: 12 }) {
+      Column({ space: 8 }) {
         ForEach(this.reviewNames, (accountName: string, index: number) => {
-          Column({ space: 12 }) {
+          Column({ space: 8 }) {
             if (index > 0) {
               Divider().color($r('app.color.border'))
             }
@@ -661,60 +1017,38 @@ struct Index {
     this.feedback()
     if (this.reviewNames.length > 0) {
       Button(this.busy ? '正在保存…' : `导入 ${this.reviewNames.length} 个账户`)
-        .actionStyle($r('app.color.accent'), $r('app.color.on_accent'), 48)
+        .actionStyle($r('app.color.primary_button'), $r('app.color.on_accent'), 44)
         .width('100%')
         .enabled(!this.busy)
         .onClick(() => this.saveAccounts(this.pending))
     }
   }
 
-  @Builder
-  private privacySection(title: string, body: string) {
-    Column({ space: 6 }) {
-      Text(title)
-        .fontSize(16)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.ink'))
-      Text(body)
-        .fontSize(14)
-        .lineHeight(22)
-        .fontColor($r('app.color.muted'))
-        .width('100%')
-    }
-    .alignItems(HorizontalAlign.Start)
-    .width('100%')
-  }
-
-  @Builder
-  private privacyScreen() {
-    this.pageHeader('隐私与数据')
-    Column({ space: 14 }) {
-      this.privacySection('本机存储',
-        '账户名称、服务商和设置密钥保存在本机的系统安全存储里。应用在设备上计算验证码，应用本身没有账户登录、联网或云同步功能。')
-      Divider().color($r('app.color.border'))
-      this.privacySection('扫码和复制',
-        '扫码和选择照片由系统扫码界面完成。点击复制时，应用会把本次验证码写入系统剪贴板。')
-      Divider().color($r('app.color.border'))
-      this.privacySection('删除账户',
-        '删除账户会移除对应的本地设置密钥。卸载应用也会清除这些数据。请在原服务保存恢复码或启用另一种验证方式。')
-    }
-    .cardSurface()
-  }
-
   build() {
     Scroll() {
-      Column({ space: 16 }) {
-        if (this.screen === PageMode.List) {
+      Column({ space: 12 }) {
+        if (this.privacyRevoked) {
+          Text('已撤回隐私同意').fontSize(24).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+          this.feedback()
+          Button('退出应用')
+            .actionStyle($r('app.color.primary_button'), $r('app.color.on_accent'), 44)
+            .width('100%')
+            .onClick(() => this.exitAfterPrivacyRevocation())
+        } else if (this.screen === PageMode.List) {
           this.listScreen()
+        } else if (this.screen === PageMode.Settings) {
+          this.settingsScreen()
+        } else if (this.screen === PageMode.Google) {
+          this.googleScreen()
+        } else if (this.screen === PageMode.BackupImport || this.screen === PageMode.BackupExport) {
+          this.backupScreen(this.screen === PageMode.BackupExport)
         } else if (this.screen === PageMode.Manual) {
           this.manualScreen()
         } else if (this.screen === PageMode.Review) {
           this.reviewScreen()
-        } else {
-          this.privacyScreen()
         }
       }
-      .padding({ left: 20, right: 20, top: 22, bottom: 28 })
+      .padding({ left: 16, right: 16, top: 14, bottom: 20 })
       .width('100%')
       .constraintSize({ maxWidth: 600 })
       .alignItems(HorizontalAlign.Start)

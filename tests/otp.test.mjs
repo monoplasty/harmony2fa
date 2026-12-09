@@ -4,6 +4,7 @@ import { test } from 'node:test';
 
 import * as otp from '../entry/src/main/ets/core/Otp.ets';
 import * as migration from '../entry/src/main/ets/core/GoogleMigration.ets';
+import { parseBackupAccounts } from '../entry/src/main/ets/core/Backup.ets';
 
 const sign = async (algorithm, key, message) =>
   createHmac(algorithm, key).update(message).digest();
@@ -112,4 +113,20 @@ test('Google migration rejects malformed payloads and invalid batch indices', ()
     migrationUri([...entry('Alice', 2), 16, 2]),
     migrationUri([...entry('Alice', 2), 16, 1, 24, 2, 32, 2])
   ]) assert.throws(() => migration.parseGoogleMigration(uri, utf8), { name: 'OtpInputError' });
+});
+
+test('backup restores Unicode labels and the original TOTP parameters', () => {
+  const accounts = [
+    otp.parseOtpUri('otpauth://totp/Alice?secret=JBSWY3DPEE&algorithm=SHA512&digits=8&period=45'),
+    otp.manualAccount('示例服务', '张三+工作@example.com', 'JBSWY3DPEE')
+  ];
+  assert.deepEqual(parseBackupAccounts(JSON.stringify(accounts)), accounts);
+});
+
+test('backup rejects a malformed file or invalid account before any account can be imported', () => {
+  const valid = otp.manualAccount('Example', 'Alice', 'JBSWY3DPEE');
+  for (const input of [
+    '[', '{}', 'null', '[]', JSON.stringify([null]), JSON.stringify([valid, { ...valid, period: 0 }]),
+    JSON.stringify([valid, { ...valid, secret: null }])
+  ]) assert.throws(() => parseBackupAccounts(input), { name: 'OtpInputError' });
 });

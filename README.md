@@ -1,33 +1,54 @@
-# Authenticator验证
+# 动态验证令牌
 
-Harmony2FA 是一款面向 HarmonyOS 5.0 及以上手机的离线两步验证器，使用 ArkTS 和 ArkUI 开发。添加服务的设置密钥后，即可在手机上生成基于时间的一次性验证码（TOTP）。
+动态验证令牌是一款面向 HarmonyOS 5.0 及以上手机的离线两步验证器，使用 ArkTS 和 ArkUI 开发。添加服务的设置密钥后，即可在手机上生成基于时间的一次性验证码（TOTP）。
 
 ## 应用截图
 
-| 验证码列表 | 手动添加 | 隐私与数据 |
+| 首页 | 深色设置 | Google Authenticator 迁移 |
 | :---: | :---: | :---: |
-| <img src="docs/screenshots/codes.png" width="230" alt="演示账户的动态验证码、刷新倒计时和复制按钮"> | <img src="docs/screenshots/manual-add.png" width="230" alt="手动添加账户的服务商、账户名称和设置密钥输入框"> | <img src="docs/screenshots/privacy.png" width="230" alt="说明本机存储、扫码、复制和删除账户的隐私与数据页面"> |
+| <img src="docs/screenshots/codes.png" width="200" alt="首页的搜索框、明暗主题切换和两个演示账户的动态验证码"> | <img src="docs/screenshots/settings.png" width="200" alt="深色设置页，包含本地导入、导出、Google 迁移和华为托管隐私入口"> | <img src="docs/screenshots/google-migration.png" width="200" alt="Google Authenticator 迁移步骤和扫描迁移二维码按钮"> |
 
-截图来自 HarmonyOS 手机模拟器，列表中的账户为演示数据。
+| 从本地导入 | 导出到本地 |
+| :---: | :---: |
+| <img src="docs/screenshots/local-import.png" width="200" alt="本地导入页面和选择 .h2fa 备份文件的按钮"> | <img src="docs/screenshots/local-export.png" width="200" alt="本地导出页面的备份密码和确认密码输入框"> |
+
+截图来自当前版本的 HarmonyOS 手机模拟器，首页使用演示账户。
 
 ## 功能介绍
 
 - **离线生成验证码**。支持 SHA-1、SHA-256、SHA-512 和 6 位或 8 位 TOTP，显示刷新倒计时，可复制当前验证码。
 - **扫码或手动添加**。支持相机扫描和从相册选择二维码，也可以手动输入 Base32 设置密钥或粘贴 `otpauth://totp/` 链接。手输密钥默认使用 SHA-1、6 位验证码，每 30 秒刷新。
-- **迁移 Google Authenticator 账户**。支持扫描导出二维码，在确认页核对账户后批量导入其中的 TOTP 账户。多张迁移码需要逐张扫描。
-- **管理本地账户**。支持按服务商或账户名称搜索，并可删除账户。账户信息和设置密钥加密存放在本机 HarmonyOS Asset Store 中，无需登录，也不会同步到云端。
+- **迁移 Google Authenticator 账户**。从设置页扫描迁移二维码，批量导入 TOTP 账户。
+- **本地备份和恢复**。支持将全部账户保存为密码加密的 `.h2fa` 文件，并从该文件恢复。
+- **管理本地账户**。首页支持按服务商或账户名称搜索、删除账户和切换明暗主题。账户信息和设置密钥加密存放在本机 HarmonyOS Asset Store 中。
+- **华为托管隐私声明**。启用隐私托管的分发版本首次打开时，由 HarmonyOS 提示阅读并选择是否同意。应用内可从「设置 → 隐私政策」查看托管声明，也可在设置中撤回同意。
 
 ## 绑定账户
 
 1. 在要绑定的服务中打开两步验证设置，选择验证器应用，获取设置二维码或密钥。
-2. 在 Harmony2FA 选择 **扫描二维码** 或 **手动添加**，保存账户。
+2. 在动态验证令牌中选择 **扫描二维码** 或 **手动添加**，保存账户。
 3. 把生成的验证码填回服务的设置页面，完成绑定。
 
-Google 账号可使用标准设置二维码。迁移已有账户时，在旧设备的 Google Authenticator 中选择 **转移账号 → 导出账号**。
+Google 账号初次绑定时，可直接扫描账号安全设置中的验证器二维码。
 
 Microsoft 账号请在安全设置中选择 **其他验证器应用**。Microsoft Entra 工作或学校账号需要管理员允许第三方软件 OATH 令牌。推送批准、无密码登录、通行密钥及微软专用激活二维码由 Microsoft Authenticator 处理。当前版本仅支持基于时间的验证码，计数器验证码（HOTP）暂不支持。
 
-验证码依赖设备时间，建议开启系统自动校时。应用无账号和云备份，换机或卸载前请保留各服务的恢复码，或先验证其他登录方式可用。
+验证码依赖设备时间，建议开启系统自动校时。
+
+## 迁移与备份
+
+### 从 Google Authenticator 导入
+
+1. 在旧设备的 Google Authenticator 中选择「转移账号 → 导出账号」，选中要迁移的账户并生成二维码。
+2. 在动态验证令牌中打开「设置 → 从 Google Authenticator 导入」，扫描迁移二维码，核对账户后确认导入。
+3. 如果生成了多张二维码，请逐张扫描并确认导入。
+
+### 本地备份和恢复
+
+- **导出**。打开「设置 → 导出到本地」，设置至少 12 个字符的备份密码，选择保存位置。应用会将全部账户写入加密的 `.h2fa` 文件。
+- **恢复**。打开「设置 → 从本地导入」，选择备份文件并输入导出时的密码。核对账户后确认导入。已有账户会保留，重复账户会跳过。
+
+换机或卸载前，请保管好备份文件、备份密码和各服务的恢复码。
 
 ## 鸿蒙构建
 
@@ -62,7 +83,7 @@ hvigorw assembleApp --mode project -p product=default -p buildMode=release --no-
 
 ## 协议测试
 
-在仓库根目录使用 Node.js 22.15 或更高版本运行 TOTP、设置链接和迁移码测试。
+在仓库根目录使用 Node.js 22.15 或更高版本运行 TOTP、设置链接、迁移码和备份数据测试。
 
 ```sh
 node --disable-warning=ExperimentalWarning --import ./tests/arkts-loader.mjs --test tests/otp.test.mjs
